@@ -11,6 +11,7 @@ import { openAny, resolveMime, type MediaField, type ThreadRecord } from '@fairh
 import { hasUnlocked, parseGateJson } from './aol'
 import { fetchResumable } from './retrieve'
 import { fetchSealedBytes as fetchSealed } from './sealed-fetch'
+import { resolveFblSealedBytes } from './fbl'
 import { setOpened, getOpened, getSealed, setSealed, deleteSealed } from './open-cache'
 import { mediaCacheKeyFor, osMediaCacheDelete, osMediaCacheGet, osMediaCachePut, osReportTransfer } from './os-media-cache'
 import { env } from './env'
@@ -224,9 +225,25 @@ export function openNow(thread: ThreadRecord, media: MediaField): OpenTask {
           }
         }
         if (!stored) {
-          stored = media.piece !== undefined
-            ? await fetchSealedBytes(media, thread, ctrl.signal, emit)
-            : await fetchClearBytes(media, ctrl.signal, emit)
+          if (media.piece !== undefined && media.fcid !== undefined) {
+            // FBL large file: manifest piece + root fcid. Null means legacy
+            // single-piece sealed bytes.
+            const gateChain = thread.payload?.gate ? parseGateJson(thread.payload.gate)?.gate.chain : undefined
+            stored = (await resolveFblSealedBytes(media.piece, media.fcid, (piece) =>
+              fetchSealed({
+                piece,
+                owner: thread.owner,
+                ...(gateChain ? { gateChain } : {}),
+                source: 'fairhaven-web',
+                withCdn: env.synapseEnableCdn,
+                signal: ctrl.signal,
+                onProgress: (received, total) => emit({ s: 'fetching', received, total: media.size ?? total }),
+              }))) ?? (await fetchSealedBytes(media, thread, ctrl.signal, emit))
+          } else if (media.piece !== undefined) {
+            stored = await fetchSealedBytes(media, thread, ctrl.signal, emit)
+          } else {
+            stored = await fetchClearBytes(media, ctrl.signal, emit)
+          }
           if (media.piece !== undefined) setSealed(locator, stored)
           void osMediaCachePut(osCacheKey, stored, { encrypted: media.piece !== undefined })
         } else {

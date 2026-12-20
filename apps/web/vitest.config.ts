@@ -12,6 +12,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@fairhaven/board-core': fileURLToPath(new URL('../../packages/board-core/src/index.ts', import.meta.url)),
+      'haven-aol': fileURLToPath(new URL('./haven-aol/packages/typescript/src/index.ts', import.meta.url)),
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
