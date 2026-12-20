@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { resolveFblSealedBytes } from '../src/lib/fbl'
 
+// File-relative candidates (CI runs vitest from the repo root, so cwd is
+// not apps/web): the vendored checkout inside apps/web first, then a
+// sibling haven-aol checkout next to this repo.
 const candidates = [
-  resolve(process.cwd(), 'haven-aol/tests/fixtures/fbl-manifest.json'),
-  resolve(process.cwd(), '../../haven-aol/tests/fixtures/fbl-manifest.json'),
-  resolve(process.cwd(), '../../../haven-aol/tests/fixtures/fbl-manifest.json'),
+  fileURLToPath(new URL('../haven-aol/tests/fixtures/fbl-manifest.json', import.meta.url)),
+  fileURLToPath(new URL('../../../../haven-aol/tests/fixtures/fbl-manifest.json', import.meta.url)),
 ]
 const fixturePath = candidates.find((p) => existsSync(p))
 const unhex = (s: string) => new Uint8Array(Buffer.from(s, 'hex'))
 
 describe.skipIf(!fixturePath)('FBL large-file reading', () => {
-  const fixture = JSON.parse(readFileSync(fixturePath!, 'utf-8'))
+  const fixture = fixturePath ? JSON.parse(readFileSync(fixturePath, 'utf-8')) : {}
 
   for (const name of ['flat', 'nested'] as const) {
     it(`reassembles the ${name} file from its manifest and leaf pieces`, async () => {
