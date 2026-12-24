@@ -50,7 +50,7 @@ jobs:
           corepack enable
           corepack prepare pnpm@11 --activate
 
-      - name: Checkout haven-aol sibling (board-core file: dep)
+      - name: Checkout haven-aol sibling (board-core file dep)
         run: |
           set -euo pipefail
           git clone --depth 1 https://github.com/Haven-hvn/haven-aol.git ../haven-aol
