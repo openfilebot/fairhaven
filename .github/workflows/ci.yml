@@ -27,6 +27,12 @@ jobs:
           corepack prepare pnpm@11 --activate
           pnpm --version
 
+      - name: Checkout haven-aol sibling (board-core file: dep)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Haven-hvn/haven-aol.git ../haven-aol
+          cd ../haven-aol/packages/typescript && npm ci --no-audit --no-fund && npm run build
+
       - name: Install (packages only)
         # The web app needs the haven-aol checkout; the packages do not.
         run: pnpm install --no-frozen-lockfile --filter './packages/*' --filter fairhaven-workspace
@@ -68,6 +74,12 @@ jobs:
           set -euo pipefail
           corepack enable
           corepack prepare pnpm@11 --activate
+
+      - name: Checkout haven-aol sibling (board-core file: dep)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Haven-hvn/haven-aol.git ../haven-aol
+          cd ../haven-aol/packages/typescript && npm ci --no-audit --no-fund && npm run build
 
       - name: Install
         run: pnpm install --no-frozen-lockfile
