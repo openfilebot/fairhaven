@@ -12,6 +12,7 @@
  */
 
 import * as fee from 'filecoin-encryption-envelope'
+import { concatenateChunks, isFeeEnvelope, openSealed } from 'haven-aol/stream'
 import {
   FRAME_BASE_IV_BYTES,
   FRAME_HEADER_BYTES,
@@ -83,15 +84,7 @@ export async function deriveFeeKid(derivationInput: Uint8Array): Promise<Uint8Ar
   return new Uint8Array(digest, 0, 16)
 }
 
-/**
- * Cheap prefix check for a FEE (FRC-0120) COSE envelope:
- * - COSE_Encrypt (CBOR Tag 96): `0xd8 0x60`
- * - COSE_Encrypt0 (CBOR Tag 16): `0xd0`
- */
-export function isFeeEnvelope(data: Uint8Array): boolean {
-  if (data.length < 2) return false
-  return (data[0] === 0xd8 && data[1] === 0x60) || data[0] === 0xd0
-}
+export { isFeeEnvelope } from 'haven-aol/stream'
 
 function streamFromBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -162,7 +155,11 @@ export async function sealFee(
 }
 
 /**
- * Decrypt a FEE (FRC-0120) scheme 2 envelope using an A256KW KEK.
+ * Decrypt a FEE (FRC-0120) scheme 2 envelope using an A256KW KEK, through
+ * the shared `haven-aol/stream` module (the one decrypt path every Haven
+ * client uses; sealing above stays local orchestration over the same
+ * `filecoin-encryption-envelope` library, so envelopes are compatible).
+ * The KEK is passed by value only and never stored or logged here.
  */
 export async function openFee(
   sealed: Uint8Array,
@@ -175,15 +172,19 @@ export async function openFee(
   if (!isFeeEnvelope(sealed)) {
     throw new Error('board-core: payload is not a FEE (FRC-0120) COSE envelope')
   }
-  const keys = opts?.kid !== undefined ? [{ kek, kid: opts.kid }, { kek }] : [{ kek }]
-  const unwrapper = await fee.recipients.createA256KWUnwrapper(keys)
-  const decryptedStream = streamFromBytes(sealed).pipeThrough(fee.decryptWith(unwrapper))
-  return await collectStream(decryptedStream, opts?.signal)
+  if (opts?.signal?.aborted) throw new DOMException('Open cancelled', 'AbortError')
+  const opened = await openSealed(sealed, opts?.kid !== undefined ? { kek, kid: opts.kid } : { kek }, opts?.signal)
+  const chunks: Uint8Array[] = []
+  for await (const chunk of opened.chunks(opts?.signal ? { signal: opts.signal } : undefined)) {
+    chunks.push(chunk)
+  }
+  return concatenateChunks(chunks)
 }
 
 /**
  * Authenticated byte-range decryption of a FEE (FRC-0120) scheme 2 envelope
- * in O(chunk_size) work. `start` is inclusive, `end` is exclusive.
+ * in O(chunk_size) work, via `haven-aol/stream` `readRange`.
+ * `start` is inclusive, `end` is exclusive.
  */
 export async function openFeeRange(
   sealed: Uint8Array,
@@ -198,17 +199,29 @@ export async function openFeeRange(
   if (!isFeeEnvelope(sealed)) {
     throw new Error('board-core: payload is not a FEE (FRC-0120) COSE envelope')
   }
-  const keys = opts?.kid !== undefined ? [{ kek, kid: opts.kid }, { kek }] : [{ kek }]
-  const unwrapper = await fee.recipients.createA256KWUnwrapper(keys)
-  const result = await fee.decryptRangeWith(sealed, unwrapper, { offset: start, length: end - start })
-  return await collectStream(result.stream, opts?.signal)
+  if (opts?.signal?.aborted) throw new DOMException('Open cancelled', 'AbortError')
+  const opened = await openSealed(sealed, opts?.kid !== undefined ? { kek, kid: opts.kid } : { kek }, opts?.signal)
+  return opened.readRange(start, end - start, opts?.signal)
 }
 
 /** Decrypt a FEE (FRC-0120) envelope and emit completion progress. */
 export async function openAny(sealed: Uint8Array, aesKey: Uint8Array, onProgress?: (p: OpenProgress) => void, signal?: AbortSignal): Promise<Uint8Array> {
-  const plain = await openFee(sealed, aesKey, signal !== undefined ? { signal } : undefined)
-  onProgress?.({ chunk: 1, chunks: 1 })
-  return plain
+  if (aesKey.length !== fee.constants.KEY_SIZE) {
+    throw new Error(`board-core: AES key must be ${fee.constants.KEY_SIZE} bytes, got ${aesKey.length}`)
+  }
+  if (!isFeeEnvelope(sealed)) {
+    throw new Error('board-core: payload is not a FEE (FRC-0120) COSE envelope')
+  }
+  if (signal?.aborted) throw new DOMException('Open cancelled', 'AbortError')
+  const opened = await openSealed(sealed, { kek: aesKey }, signal)
+  const chunks: Uint8Array[] = []
+  for await (const chunk of opened.chunks({
+    ...(signal ? { signal } : {}),
+    onProgress: (index, total) => onProgress?.({ chunk: index + 1, chunks: total }),
+  })) {
+    chunks.push(chunk)
+  }
+  return concatenateChunks(chunks)
 }
 
 // ── Convenience: text round-trip ────────────────────────────────────────

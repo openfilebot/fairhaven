@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { openSealed } from 'haven-aol/stream'
 import {
   decodeTextPlain,
   deriveFeeKid,
@@ -87,8 +88,12 @@ describe('FEE (FRC-0120) sealing', () => {
     expect(await openFee(sealed, key, { kid })).toEqual(plain)
     expect(await openAny(sealed, key)).toEqual(plain)
 
-    // Range decrypt across chunk boundary
+    // Range decrypt across chunk boundary (board-core wrapper delegates
+    // to the shared haven-aol/stream readRange)
     const slice = await openFeeRange(sealed, key, 16000, 17000, { kid })
     expect(slice).toEqual(plain.subarray(16000, 17000))
+    const shared = await openSealed(sealed, { kek: key, kid })
+    expect(await shared.readRange(16000, 1000)).toEqual(plain.subarray(16000, 17000))
+    expect(await shared.readRange(0, plain.length)).toEqual(plain)
   })
 })

@@ -7,11 +7,13 @@
  * Explicit clicks reuse the same task machinery with progress + cancel.
  */
 
-import { openAny, resolveMime, type MediaField, type ThreadRecord } from '@fairhaven/board-core'
+import { ENUM_TO_MIME, resolveMime, type MediaField, type ThreadRecord } from '@fairhaven/board-core'
+import { bytesSource, fblStoredSource, openSealed, singleBlockCarSource, type RandomAccessSource, type SealedObject } from 'haven-aol/stream'
+import { isFblRootCandidate } from 'haven-aol'
 import { hasUnlocked, parseGateJson } from './aol'
 import { fetchResumable } from './retrieve'
 import { fetchSealedBytes as fetchSealed } from './sealed-fetch'
-import { resolveFblSealedBytes } from './fbl'
+import { decryptSourceToPlaintext } from './blob-decrypt'
 import { setOpened, getOpened, getSealed, setSealed, deleteSealed } from './open-cache'
 import { mediaCacheKeyFor, osMediaCacheDelete, osMediaCacheGet, osMediaCachePut, osReportTransfer } from './os-media-cache'
 import { env } from './env'
@@ -27,6 +29,13 @@ export interface OpenTask {
 
 function locatorOf(media: MediaField): string {
   return media.piece ?? media.fcid ?? ''
+}
+
+/** Sealed video/audio with a known record mime streams in place (MSE) instead of decrypting whole-blob. */
+export function isSealedAv(media: MediaField): boolean {
+  if (media.piece === undefined) return false
+  const label = ENUM_TO_MIME[media.mime]
+  return label !== undefined && (label.startsWith('video/') || label.startsWith('audio/'))
 }
 
 const tasks = new Map<string, OpenTask>()
@@ -176,22 +185,92 @@ export function describeError(e: unknown): string {
   return String(e)
 }
 
-async function openMediaBytes(thread: ThreadRecord, media: MediaField, stored: Uint8Array, onPhase: (p: Phase) => void, signal: AbortSignal): Promise<Uint8Array> {
-  if (media.piece === undefined) return stored
+async function openMediaBytes(thread: ThreadRecord, media: MediaField, source: RandomAccessSource, onPhase: (p: Phase) => void, signal: AbortSignal): Promise<Uint8Array> {
+  if (media.piece === undefined) throw new Error('sealed source without a piece')
   const gateJson = thread.payload?.gate
   if (!gateJson) throw new Error('sealed media without a gate')
   // Text and media share one AES key per post: unwrap via the post's gate
-  // record, then open the framed media bytes with progress.
+  // record, then open the framed media bytes with progress. The KEK is
+  // passed by value into the shared stream module and never stored/logged.
   const { aesKeyForGate } = await import('./aol')
   onPhase({ s: 'opening', chunk: 0, chunks: 0 })
   const aesKey = await aesKeyForGate(gateJson)
   if (signal.aborted) throw new DOMException('Open cancelled', 'AbortError')
   try {
-    return await openAny(stored, aesKey, (p) => onPhase({ s: 'opening', chunk: p.chunk, chunks: p.chunks }), signal)
+    return await decryptSourceToPlaintext(source, aesKey, signal, (index, total) =>
+      onPhase({ s: 'opening', chunk: index + 1, chunks: total }),
+    )
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e
     throw new Error(`opening failed: ${describeError(e)}`)
   }
+}
+
+function fetchPieceFor(thread: ThreadRecord, signal: AbortSignal, onPhase?: (received: number, total?: number) => void): (piece: string) => Promise<Uint8Array> {
+  const gateChain = thread.payload?.gate ? parseGateJson(thread.payload.gate)?.gate.chain : undefined
+  return (piece) =>
+    fetchSealed({
+      piece,
+      owner: thread.owner,
+      ...(gateChain ? { gateChain } : {}),
+      source: 'fairhaven-web',
+      withCdn: env.synapseEnableCdn,
+      signal,
+      ...(onPhase ? { onProgress: onPhase } : {}),
+    })
+}
+
+/**
+ * The sealed-bytes source for one media field, through the shared
+ * `haven-aol/stream` storage layer: an FBL root (dag-cbor `fcid` +
+ * manifest `piece`) reassembles via `fblStoredSource` (no piece index =
+ * loud error, no legacy single-piece fallback); anything else is the
+ * single-block CARv1 piece unwrapped by `singleBlockCarSource`. Only
+ * retrieval-policy (owner-scoped Synapse/FilBeam) stays local.
+ */
+async function sealedSource(thread: ThreadRecord, media: MediaField, signal: AbortSignal, emit: (p: Phase) => void): Promise<RandomAccessSource> {
+  if (!media.piece) throw new Error('no piece reference')
+  const locator = locatorOf(media)
+  const osCacheKey = mediaCacheKeyFor({ piece: media.piece, ...(media.fcid !== undefined ? { fcid: media.fcid } : {}) })
+  const fromOs = await osMediaCacheGet(osCacheKey)
+  if (fromOs) {
+    emit({ s: 'fetching', received: fromOs.length, total: fromOs.length })
+    return singleBlockCarSource(bytesSource(fromOs))
+  }
+  const fetchPiece = fetchPieceFor(thread, signal, (received, total) =>
+    emit({ s: 'fetching', received, total: media.size ?? total }),
+  )
+  if (media.fcid !== undefined && isFblRootCandidate(media.fcid)) {
+    const source = await fblStoredSource({
+      rootCid: media.fcid,
+      manifestBytes: await fetchPiece(media.piece),
+      fetchPiece,
+      onProgress: (done, total) => emit({ s: 'fetching', received: total > 0 ? Math.round(((media.size ?? 0) * done) / total) : 0, total: media.size }),
+    })
+    if (source === null) throw new Error('FBL manifest carries no leaf piece index')
+    return source
+  }
+  const pieceBytes = getSealed(locator) ?? (await fetchSealedBytes(media, thread, signal, emit))
+  setSealed(locator, pieceBytes)
+  emit({ s: 'fetching', received: pieceBytes.length, total: media.size ?? pieceBytes.length })
+  void osMediaCachePut(osCacheKey, pieceBytes, { encrypted: true })
+  return singleBlockCarSource(bytesSource(pieceBytes))
+}
+
+/**
+ * Open (but do not decrypt) sealed media for streaming playback: resolves
+ * the gate KEK by value and hands a `SealedObject` to
+ * `haven-aol/stream-player`. Clear media has no SealedObject and is not
+ * handled here.
+ */
+export async function openSealedMedia(thread: ThreadRecord, media: MediaField, signal: AbortSignal, onPhase: (p: Phase) => void): Promise<SealedObject> {
+  const gateJson = thread.payload?.gate
+  if (!gateJson) throw new Error('sealed media without a gate')
+  const { aesKeyForGate } = await import('./aol')
+  const kek = await aesKeyForGate(gateJson)
+  if (signal.aborted) throw new DOMException('Fetch cancelled', 'AbortError')
+  const source = await sealedSource(thread, media, signal, onPhase)
+  return openSealed(source, { kek }, signal)
 }
 
 /** Explicit open with progress + cancel. Dedicated to one (thread, media). */
@@ -212,57 +291,27 @@ export function openNow(thread: ThreadRecord, media: MediaField): OpenTask {
     },
     promise: (async () => {
       try {
-        const osCacheKey = mediaCacheKeyFor({
-          ...(media.piece !== undefined ? { piece: media.piece } : {}),
-          ...(media.fcid !== undefined ? { fcid: media.fcid } : {}),
-        })
-        let stored = media.piece !== undefined ? getSealed(locator) : undefined
-        if (!stored && osCacheKey) {
-          const fromOs = await osMediaCacheGet(osCacheKey)
-          if (fromOs) {
-            stored = fromOs
-            if (media.piece !== undefined) setSealed(locator, stored)
-          }
-        }
-        if (!stored) {
-          if (media.piece !== undefined && media.fcid !== undefined) {
-            // FBL large file: manifest piece + root fcid. Null means legacy
-            // single-piece sealed bytes.
-            const gateChain = thread.payload?.gate ? parseGateJson(thread.payload.gate)?.gate.chain : undefined
-            stored = (await resolveFblSealedBytes(media.piece, media.fcid, (piece) =>
-              fetchSealed({
-                piece,
-                owner: thread.owner,
-                ...(gateChain ? { gateChain } : {}),
-                source: 'fairhaven-web',
-                withCdn: env.synapseEnableCdn,
-                signal: ctrl.signal,
-                onProgress: (received, total) => emit({ s: 'fetching', received, total: media.size ?? total }),
-              }))) ?? (await fetchSealedBytes(media, thread, ctrl.signal, emit))
-          } else if (media.piece !== undefined) {
-            stored = await fetchSealedBytes(media, thread, ctrl.signal, emit)
-          } else {
-            stored = await fetchClearBytes(media, ctrl.signal, emit)
-          }
-          if (media.piece !== undefined) setSealed(locator, stored)
-          void osMediaCachePut(osCacheKey, stored, { encrypted: media.piece !== undefined })
-        } else {
-          emit({ s: 'fetching', received: stored.length, total: stored.length })
-        }
         let opened: Uint8Array
-        try {
-          opened = await openMediaBytes(thread, media, stored, emit, ctrl.signal)
-        } catch (e) {
-          if (e instanceof DOMException && e.name === 'AbortError') throw e
-          // Drop cached sealed bytes so the next manual retry re-fetches cleanly,
-          // and surface the actual decryption error instead of masking it behind
-          // a throwaway-account StorageManager fallback.
-          if (media.piece !== undefined) {
+        if (media.piece !== undefined) {
+          const osCacheKey = mediaCacheKeyFor({
+            piece: media.piece,
+            ...(media.fcid !== undefined ? { fcid: media.fcid } : {}),
+          })
+          try {
+            const source = await sealedSource(thread, media, ctrl.signal, emit)
+            opened = await openMediaBytes(thread, media, source, emit, ctrl.signal)
+          } catch (e) {
+            if (e instanceof DOMException && e.name === 'AbortError') throw e
+            // Drop cached sealed bytes so the next manual retry re-fetches cleanly,
+            // and surface the actual decryption error instead of masking it behind
+            // a throwaway-account StorageManager fallback.
             deleteSealed(locator)
             void osMediaCacheDelete(osCacheKey)
+            const msg = e instanceof Error ? e.message : String(e)
+            throw new Error(`decryption failed: ${msg}`)
           }
-          const msg = e instanceof Error ? e.message : String(e)
-          throw new Error(`decryption failed: ${msg}`)
+        } else {
+          opened = await fetchClearBytes(media, ctrl.signal, emit)
         }
         // Metadata first, magic bytes second: known enum always wins; sniff
         // the decrypted plaintext only when the record mime is absent/unknown.
@@ -322,6 +371,7 @@ export function prefetch(thread: ThreadRecord, media: MediaField, top = Number.P
   const locator = locatorOf(media)
   if (!locator || getOpened(locator) || tasks.has(locator)) return
   if (!canOpenNow(thread, media)) return
+  if (isSealedAv(media)) return // sealed AV streams via stream-player on click, never whole-blob prefetched
   if (media.piece !== undefined && (media.size ?? 0) > PREFETCH_MAX_BYTES) return
   if (idle.has(locator) || idleQueue.some((j) => j.locator === locator)) return
   idleQueue.push({ thread, media, locator, top })

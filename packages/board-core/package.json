@@ -28,7 +28,8 @@
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
     "filecoin-encryption-envelope": "^0.1.2",
-    "viem": "2.58.6"
+    "viem": "2.58.6",
+    "haven-aol": "file:../../../haven-aol/packages/typescript"
   },
   "devDependencies": {
     "tsdown": "0.23.7",

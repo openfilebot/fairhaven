@@ -69,6 +69,8 @@ const nextConfig = {
     for (const p of ethersWsAliasPaths(join(__dirname, 'node_modules', 'ethers'))) wsAliasEntries[p] = join(__dirname, 'src/mocks/ws.js')
     config.resolve.alias = {
       ...config.resolve.alias,
+      'haven-aol/stream-player': join(__dirname, 'haven-aol/packages/typescript/src/stream-player.ts'),
+      'haven-aol/stream': join(__dirname, 'haven-aol/packages/typescript/src/stream.ts'),
       'haven-aol': join(__dirname, 'haven-aol/packages/typescript/src/index.ts'),
       '@': join(__dirname, 'src'),
       '@react-native-async-storage/async-storage': join(__dirname, 'src/mocks/react-native-async-storage.js'),

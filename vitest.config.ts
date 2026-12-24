@@ -10,6 +10,9 @@ export default defineConfig({
   resolve: {
     alias: {
       '@fairhaven/board-core': fileURLToPath(new URL('./packages/board-core/src/index.ts', import.meta.url)),
+      'haven-aol/stream': fileURLToPath(new URL('../haven-aol/packages/typescript/src/stream.ts', import.meta.url)),
+      'haven-aol/stream-player': fileURLToPath(new URL('../haven-aol/packages/typescript/src/stream-player.ts', import.meta.url)),
+      'haven-aol': fileURLToPath(new URL('../haven-aol/packages/typescript/src/index.ts', import.meta.url)),
     },
   },
   test: {

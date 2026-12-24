@@ -22,7 +22,6 @@ import {
   encodeTextPlain,
   freshAesKey,
   gateCidForText,
-  openAny,
   sealFee,
   sha256Hex,
   toBase64,
@@ -32,6 +31,8 @@ import {
   type ChainVariant,
 } from '@fairhaven/board-core'
 import { env } from './env'
+import { decryptSourceToPlaintext } from './blob-decrypt'
+import { bytesSource } from 'haven-aol/stream'
 
 export interface WalletClientLike {
   account: { address: string }
@@ -349,7 +350,7 @@ export async function openSealedText(payload: BoardPayload): Promise<string> {
   if (!vetKey) throw new Error('not unlocked on this device yet')
   const sdk = await import('haven-aol')
   const aesKey = sdk.ibeDecryptAesKey(JSON.parse(payload.gate).encryptedAesKey as string, vetKey)
-  return decodeTextPlain(await openAny(fromBase64(payload.text.sealed), aesKey))
+  return decodeTextPlain(await decryptSourceToPlaintext(bytesSource(fromBase64(payload.text.sealed)), aesKey))
 }
 
 // ── Sealing (writes) ────────────────────────────────────────────────────────

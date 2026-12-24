@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { createStreamingPlayback, type MediaElementLike, type StreamingPlayback } from 'haven-aol/stream-player'
 import { ENUM_TO_MIME, type MediaField, type ThreadRecord } from '@fairhaven/board-core'
 import { blurhashDataUrl, formatBytes, mimeKind, mimeKindForLabel, mimeLabel } from '@/lib/media'
 import { parseGateJson } from '@/lib/aol'
@@ -10,7 +11,7 @@ import { FrostCaptionLine, useFrostAction } from './FrostCaption'
 import { Lock } from './Icons'
 import { ComicReader } from './ComicReader'
 import { getOpened } from '@/lib/open-cache'
-import { canOpenNow, inFlight, openNow, type Phase } from '@/lib/prefetch'
+import { canOpenNow, describeError, inFlight, isSealedAv, openNow, openSealedMedia, type Phase } from '@/lib/prefetch'
 import { usePrefetchMedia } from '@/hooks/usePrefetch'
 
 /**
@@ -28,6 +29,72 @@ import { usePrefetchMedia } from '@/hooks/usePrefetch'
  */
 type State = { s: 'idle' } | { s: 'busy'; phase: Phase } | { s: 'open'; url: string; bytes: Uint8Array; mime?: string } | { s: 'error'; msg: string }
 
+/**
+ * Sealed video/audio: true streaming through the shared
+ * `haven-aol/stream-player` (MSE + seek restart) over `openSealedMedia`.
+ * The KEK never reaches this component; playback receives an already-open
+ * SealedObject. Where MSE is unavailable the shared player hands back a
+ * whole-file Blob URL on the same decrypt path.
+ */
+function StreamingAv({ thread, media, kind, label, onClose }: { thread: ThreadRecord; media: MediaField; kind: 'video' | 'audio'; label: string; onClose: () => void }) {
+  const [url, setUrl] = useState<string | null>(null)
+  const [phase, setPhase] = useState<Phase>({ s: 'fetching', received: 0 })
+  const [error, setError] = useState<string | null>(null)
+  const playbackRef = useRef<StreamingPlayback | null>(null)
+  const elRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
+  const bindEl = (el: HTMLVideoElement | HTMLAudioElement | null) => {
+    elRef.current = el
+    if (el) playbackRef.current?.bindMedia(el as unknown as MediaElementLike)
+  }
+  useEffect(() => {
+    const ctrl = new AbortController()
+    let playback: StreamingPlayback | null = null
+    let cancelled = false
+    ;(async () => {
+      try {
+        const sealed = await openSealedMedia(thread, media, ctrl.signal, (p) => { if (!cancelled) setPhase(p) })
+        if (cancelled) return
+        playback = createStreamingPlayback(sealed, {
+          mimeType: mimeLabel(media.mime),
+          signal: ctrl.signal,
+          onProgress: (received, total) => { if (!cancelled) setPhase({ s: 'fetching', received, total }) },
+          onUrl: (u) => { if (!cancelled) setUrl(u) },
+          onError: (e) => { if (!cancelled) setError(e.message) },
+        })
+        playbackRef.current = playback
+        if (elRef.current) playback.bindMedia(elRef.current as unknown as MediaElementLike)
+        if (playback.url) setUrl(playback.url)
+        await playback.done
+      } catch (e) {
+        if (!cancelled && !(e instanceof DOMException && e.name === 'AbortError')) setError(describeError(e))
+      }
+    })()
+    return () => {
+      cancelled = true
+      ctrl.abort()
+      playback?.stop()
+      playbackRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  return (
+    <div className="media-open">
+      <div className="file-info">{label} · <a href="#" onClick={(e) => { e.preventDefault(); onClose() }}>close</a></div>
+      {error ? (
+        <span className="error">{error}</span>
+      ) : url ? (
+        kind === 'video' ? (
+          <video ref={bindEl} src={url} controls autoPlay preload="auto" />
+        ) : (
+          <audio ref={bindEl} src={url} controls autoPlay />
+        )
+      ) : (
+        <span>streaming · {phase.s === 'fetching' ? `${formatBytes(phase.received)}${phase.total ? ` of ${formatBytes(phase.total)}` : ''}` : `opening · ${phase.chunk} of ${phase.chunks}`}</span>
+      )}
+    </div>
+  )
+}
+
 export function MediaView({ thread, media, compact }: { thread: ThreadRecord; media: MediaField; compact?: boolean }) {
   const version = useSession((s) => s.unlockVersion)
   const locator = media.piece ?? media.fcid ?? ''
@@ -41,6 +108,8 @@ export function MediaView({ thread, media, compact }: { thread: ThreadRecord; me
   const cached = getOpened(locator)
   const [st, setSt] = useState<State>(() => (cached ? { s: 'open', url: cached.url, bytes: cached.bytes, ...(cached.mime ? { mime: cached.mime } : {}) } : { s: 'idle' }))
   const [expanded, setExpanded] = useState(false)
+  const [streaming, setStreaming] = useState(false)
+  const streamingAv = isSealedAv(media) && entitled && !foreign
   const [cancel, setCancel] = useState<(() => void) | null>(null)
   // Closing an expanded view returns focus to its trigger (the collapsed
   // branch remounts a fresh node, so re-query by data attribute after tick).
@@ -89,6 +158,10 @@ export function MediaView({ thread, media, compact }: { thread: ThreadRecord; me
   }
 
   const open = () => {
+    if (streamingAv) {
+      setStreaming((s) => !s)
+      return
+    }
     if (st.s === 'open') {
       setExpanded((e) => !e)
       return
@@ -143,6 +216,14 @@ export function MediaView({ thread, media, compact }: { thread: ThreadRecord; me
         </a>
       </span>
     ) : null
+
+  if (streamingAv && streaming) {
+    return (
+      <div ref={ref}>
+        <StreamingAv thread={thread} media={media} kind={kind as 'video' | 'audio'} label={label} onClose={() => setStreaming(false)} />
+      </div>
+    )
+  }
 
   // ── Opened: inline preview (thumbnail / ready player), click to expand ──
   if (st.s === 'open') {
